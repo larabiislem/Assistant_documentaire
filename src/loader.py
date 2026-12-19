@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel
 
 from src.config import (
@@ -126,47 +127,19 @@ def _split_long_text(
     max_chunk_chars: int,
     overlap: int,
 ) -> List[str]:
-    """Découpe un texte > max_chunk_chars par fenêtre glissante respectant les frontières."""
+    """Découpe un texte > max_chunk_chars via LangChain RecursiveCharacterTextSplitter."""
     cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
     if len(cleaned) <= max_chunk_chars:
         return [cleaned] if cleaned else []
 
     safe_overlap = max(0, min(overlap, max_chunk_chars // 2))
-    chunks: List[str] = []
-    start = 0
-    total = len(cleaned)
-
-    while start < total:
-        end = min(total, start + max_chunk_chars)
-        if end < total:
-            # Cherche une frontière naturelle dans la seconde moitié de la fenêtre.
-            min_cut = start + max(1, max_chunk_chars // 2)
-            window = cleaned[min_cut:end]
-            cut_rel = -1
-            for sep in ("\n\n", "\n", ". ", "; ", " "):
-                pos = window.rfind(sep)
-                if pos != -1:
-                    cut_rel = pos + len(sep)
-                    break
-            if cut_rel > 0:
-                end = min_cut + cut_rel
-
-        piece = cleaned[start:end].strip()
-        if piece:
-            chunks.append(piece)
-
-        if end >= total:
-            break
-
-        next_start = max(start + 1, end - safe_overlap)
-        # Aligne le début du chevauchement sur le début d'un mot.
-        if next_start > start and next_start < total and not cleaned[next_start - 1].isspace():
-            ws = cleaned.find(" ", next_start, end)
-            if ws != -1 and ws + 1 < end:
-                next_start = ws + 1
-        start = next_start
-
-    return chunks
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=max_chunk_chars,
+        chunk_overlap=safe_overlap,
+        separators=["\n\n", "\n", ". ", "; ", " ", ""],
+        keep_separator=True,
+    )
+    return [piece.strip() for piece in splitter.split_text(cleaned) if piece.strip()]
 
 
 def _build_embedding_text(

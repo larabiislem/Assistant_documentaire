@@ -888,7 +888,7 @@ def render_assistant_bubble(
                         )
             if expected is not None:
                 src_label = expected.source_attendue or "Aucune (hors sujet)"
-                with st.expander(f"Réponse attendue · {expected.question_id} ({expected.type})"):
+                with st.expander(f"Réponse attendue · {expected.question_id}"):
                     st.markdown(f"**Attendu :** {expected.reponse_attendue}")
                     st.caption(f"Source attendue : `{src_label}`")
 
@@ -997,7 +997,7 @@ def main() -> None:
 
     # Compact test-question selector card (Q01–Q15)
     placeholder_opt = "Sélectionner une question officielle (Q01–Q15)…"
-    q_map = {f"{q.question_id}  ·  [{q.type}]  {q.question}": q for q in test_questions}
+    q_map = {f"{q.question_id}  ·  {q.question}": q for q in test_questions}
     q_options: List[str] = [placeholder_opt] + list(q_map.keys())
 
     with st.container(border=True):

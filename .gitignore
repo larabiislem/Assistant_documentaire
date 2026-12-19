@@ -1,6 +1,7 @@
 # Secrets & local environment
 .env
 .env.local
+.streamlit/secrets.toml
 
 # Caches & virtual environments
 .cache/

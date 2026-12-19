@@ -5,7 +5,8 @@ import re
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
-import requests
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from src.config import get_settings, masked_api_key
@@ -68,7 +69,7 @@ def extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 class GemmaClient:
-    """OpenAI-compatible HTTP client for Gemma 4 31B via custom base_url."""
+    """LangChain ChatOpenAI client for Gemma 4 31B via OpenAI-compatible base_url."""
 
     def __init__(
         self,
@@ -83,6 +84,42 @@ class GemmaClient:
         self.base_url: str = raw_base.rstrip("/")
         self.model: str = (model if model is not None else settings.llm_model_name).strip()
         self.timeout: int = int(timeout if timeout is not None else settings.llm_timeout_seconds)
+
+    def _to_lc_messages(self, messages: List[Dict[str, str]]) -> List[BaseMessage]:
+        converted: List[BaseMessage] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").lower().strip()
+            content = str(msg.get("content") or "")
+            if role == "system":
+                converted.append(SystemMessage(content=content))
+            elif role == "assistant":
+                converted.append(AIMessage(content=content))
+            else:
+                converted.append(HumanMessage(content=content))
+        return converted
+
+    def as_langchain_llm(
+        self,
+        temperature: float = 0.1,
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+        streaming: bool = False,
+    ) -> ChatOpenAI:
+        """Instantiate a configured LangChain ChatOpenAI model pointing at Gemma 4 31B."""
+        model_kwargs: Dict[str, Any] = {}
+        if json_mode:
+            model_kwargs["response_format"] = {"type": "json_object"}
+        return ChatOpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            model=self.model,
+            temperature=float(temperature),
+            max_tokens=int(max_tokens),
+            timeout=self.timeout,
+            max_retries=1,
+            streaming=streaming,
+            model_kwargs=model_kwargs,
+        )
 
     def _sanitize_error(self, message: str) -> str:
         """Guarantee the API key is never leaked in logs or UI error messages."""
@@ -105,6 +142,17 @@ class GemmaClient:
         """Return True if an API key, base URL, and model name are configured."""
         return bool(self.api_key and self.base_url and self.model)
 
+    @staticmethod
+    def _extract_content(raw_content: Any) -> str:
+        if isinstance(raw_content, list):
+            parts = [
+                part.get("text", "")
+                for part in raw_content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            return "".join(parts)
+        return str(raw_content or "")
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -112,7 +160,7 @@ class GemmaClient:
         max_tokens: int = 1024,
         json_mode: bool = False,
     ) -> LLMResponse:
-        """Send a synchronous chat completion request to the Gemma endpoint."""
+        """Send a synchronous chat completion request via LangChain ChatOpenAI."""
         if not self.is_configured():
             return LLMResponse(
                 text="",
@@ -121,78 +169,57 @@ class GemmaClient:
                 error="Client LLM non configuré (clé API ou URL manquante).",
             )
 
-        payload: Dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-            "stream": False,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-
+        lc_messages = self._to_lc_messages(messages)
         t0 = time.perf_counter()
         try:
-            resp = requests.post(
-                self._endpoint("/chat/completions"),
-                headers=self._headers(),
-                json=payload,
-                timeout=self.timeout,
+            llm = self.as_langchain_llm(
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+                streaming=False,
             )
-            # Some gateways reject response_format=json_object; retry gracefully once
-            if resp.status_code == 400 and json_mode:
-                payload.pop("response_format", None)
-                resp = requests.post(
-                    self._endpoint("/chat/completions"),
-                    headers=self._headers(),
-                    json=payload,
-                    timeout=self.timeout,
-                )
+            try:
+                ai_msg = llm.invoke(lc_messages)
+            except Exception as first_exc:
+                # Some gateways reject response_format=json_object; retry gracefully once
+                if json_mode and "400" in str(first_exc):
+                    llm_plain = self.as_langchain_llm(
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=False,
+                        streaming=False,
+                    )
+                    ai_msg = llm_plain.invoke(lc_messages)
+                else:
+                    raise
 
             latency_ms = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code >= 400:
-                detail = self._sanitize_error(resp.text[:300])
-                return LLMResponse(
-                    text="",
-                    model=self.model,
-                    latency_ms=round(latency_ms, 1),
-                    error=f"Erreur API HTTP {resp.status_code}: {detail}",
-                )
-
-            data = resp.json()
-            choices = data.get("choices") or []
-            content = ""
-            if choices:
-                msg = choices[0].get("message") or {}
-                raw_content = msg.get("content", "")
-                if isinstance(raw_content, list):
-                    # Handle multimodal-style content blocks if returned by gateway
-                    parts = [
-                        part.get("text", "")
-                        for part in raw_content
-                        if isinstance(part, dict) and part.get("type") == "text"
-                    ]
-                    content = "".join(parts)
-                else:
-                    content = str(raw_content or "")
-
-            usage_raw = data.get("usage") or {}
+            content = self._extract_content(ai_msg.content)
+            meta = getattr(ai_msg, "response_metadata", {}) or {}
+            token_usage = meta.get("token_usage") or getattr(ai_msg, "usage_metadata", {}) or {}
             usage: Dict[str, int] = {}
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                if key in usage_raw and usage_raw[key] is not None:
+            for src_key, dst_key in (
+                ("prompt_tokens", "prompt_tokens"),
+                ("completion_tokens", "completion_tokens"),
+                ("total_tokens", "total_tokens"),
+                ("input_tokens", "prompt_tokens"),
+                ("output_tokens", "completion_tokens"),
+            ):
+                if src_key in token_usage and token_usage[src_key] is not None and dst_key not in usage:
                     try:
-                        usage[key] = int(usage_raw[key])
+                        usage[dst_key] = int(token_usage[src_key])
                     except (TypeError, ValueError):
                         pass
 
+            model_name = str(meta.get("model_name") or meta.get("model") or self.model)
             return LLMResponse(
                 text=content,
-                model=str(data.get("model") or self.model),
+                model=model_name,
                 latency_ms=round(latency_ms, 1),
                 usage=usage,
                 error=None,
             )
-        except requests.Timeout:
+        except TimeoutError:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return LLMResponse(
                 text="",
@@ -215,50 +242,22 @@ class GemmaClient:
         temperature: float = 0.1,
         max_tokens: int = 1024,
     ) -> Iterator[str]:
-        """Yield streamed token chunks via SSE for responsive Streamlit UI."""
+        """Yield streamed token chunks via LangChain ChatOpenAI.stream()."""
         if not self.is_configured():
             yield ""
             return
-
-        payload: Dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-            "stream": True,
-        }
-        headers = self._headers()
-        headers["Accept"] = "text/event-stream"
-
+        lc_messages = self._to_lc_messages(messages)
         try:
-            with requests.post(
-                self._endpoint("/chat/completions"),
-                headers=headers,
-                json=payload,
-                timeout=self.timeout,
-                stream=True,
-            ) as resp:
-                if resp.status_code >= 400:
-                    return
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if not raw_line:
-                        continue
-                    line = raw_line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                        choices = evt.get("choices") or []
-                        if choices:
-                            delta = choices[0].get("delta") or {}
-                            chunk = delta.get("content")
-                            if chunk:
-                                yield str(chunk)
-                    except json.JSONDecodeError:
-                        continue
+            llm = self.as_langchain_llm(
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=False,
+                streaming=True,
+            )
+            for chunk in llm.stream(lc_messages):
+                text = self._extract_content(chunk.content)
+                if text:
+                    yield text
         except Exception:
             return
 

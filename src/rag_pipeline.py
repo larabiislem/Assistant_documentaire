@@ -4,6 +4,8 @@ import re
 import time
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, Field
 
 from src.config import REFUSAL_MESSAGE, get_settings
@@ -342,23 +344,43 @@ class RAGPipeline:
                 notes=f"Refus pré-LLM : score maximal ({top_score:.3f}) inférieur au seuil ({threshold:.2f}).",
             )
 
-        # 3. Grounded LLM Generation
+        # 3. Grounded LLM Generation via LangChain LCEL chain (ChatPromptTemplate | Runnable)
         context_str = _format_context_block(retrieved)
-        user_prompt = (
-            f"CONTEXTE DOCUMENTAIRE :\n{context_str}\n\n"
-            f"QUESTION DE L'UTILISATEUR :\n{query}\n\n"
-            "Réponds strictement au format JSON demandé."
+        prompt_template = ChatPromptTemplate.from_messages(
+            [
+                ("system", "{system_prompt}"),
+                (
+                    "human",
+                    "CONTEXTE DOCUMENTAIRE :\n{context}\n\n"
+                    "QUESTION DE L'UTILISATEUR :\n{question}\n\n"
+                    "Réponds strictement au format JSON demandé.",
+                ),
+            ]
         )
-        messages = [
-            {"role": "system", "content": RAG_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
 
-        llm_resp: LLMResponse = self.llm_client.chat(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=1024,
-            json_mode=True,
+        def _invoke_client(prompt_value: Any) -> LLMResponse:
+            role_map = {"system": "system", "human": "user", "ai": "assistant"}
+            messages = [
+                {
+                    "role": role_map.get(getattr(m, "type", "human"), "user"),
+                    "content": str(getattr(m, "content", "")),
+                }
+                for m in prompt_value.to_messages()
+            ]
+            return self.llm_client.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=1024,
+                json_mode=True,
+            )
+
+        lcel_chain = prompt_template | RunnableLambda(_invoke_client)
+        llm_resp: LLMResponse = lcel_chain.invoke(
+            {
+                "system_prompt": RAG_SYSTEM_PROMPT,
+                "context": context_str,
+                "question": query,
+            }
         )
         generation_ms = llm_resp.latency_ms
         total_ms = (time.perf_counter() - t_total_start) * 1000.0
@@ -464,16 +486,29 @@ class RAGPipeline:
         )
 
     def answer_llm_only(self, query: str, temperature: float = 0.2) -> LLMOnlyResponse:
-        """Query Gemma 4 directly as a general assistant WITHOUT any corpus context."""
-        messages = [
-            {"role": "system", "content": LLM_ONLY_SYSTEM_PROMPT},
-            {"role": "user", "content": query},
-        ]
-        resp = self.llm_client.chat(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=768,
-            json_mode=False,
+        """Query Gemma 4 directly via LangChain LCEL WITHOUT any corpus context."""
+        prompt_template = ChatPromptTemplate.from_messages(
+            [("system", "{system_prompt}"), ("human", "{question}")]
+        )
+
+        def _invoke_direct(prompt_value: Any) -> LLMResponse:
+            role_map = {"system": "system", "human": "user", "ai": "assistant"}
+            messages = [
+                {
+                    "role": role_map.get(getattr(m, "type", "human"), "user"),
+                    "content": str(getattr(m, "content", "")),
+                }
+                for m in prompt_value.to_messages()
+            ]
+            return self.llm_client.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=768,
+                json_mode=False,
+            )
+
+        resp: LLMResponse = (prompt_template | RunnableLambda(_invoke_direct)).invoke(
+            {"system_prompt": LLM_ONLY_SYSTEM_PROMPT, "question": query}
         )
         answer = strip_reasoning_and_fences(resp.text).strip() if resp.text else ""
         if resp.error and not answer:

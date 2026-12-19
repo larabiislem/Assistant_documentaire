@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-from pydantic import BaseModel, Field
+from langchain_community.retrievers import BM25Retriever
+from langchain_community.vectorstores import FAISS as LangChainFAISS
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
+from langchain_core.documents import Document as LCDocument
+from langchain_core.embeddings import Embeddings as LCEmbeddings
+from langchain_core.retrievers import BaseRetriever as LCBaseRetriever
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.loader import Chunk
 
@@ -271,6 +277,94 @@ class RetrievedChunk(BaseModel):
     matched_terms: List[str] = Field(default_factory=list)
 
 
+class _HybridTfidfEmbeddings(LCEmbeddings):
+    """LangChain Embeddings adapter using L2-normalized word + char_wb TF-IDF vectors."""
+
+    def __init__(self, word_vectorizer: Any, char_vectorizer: Any) -> None:
+        self._word_vectorizer = word_vectorizer
+        self._char_vectorizer = char_vectorizer
+        self._word_weight = math.sqrt(0.78)
+        self._char_weight = math.sqrt(0.22)
+
+    def _encode_pair(self, stemmed_texts: List[str], raw_texts: List[str]) -> List[List[float]]:
+        w_dense = self._word_vectorizer.transform(stemmed_texts).toarray().astype(np.float32) * self._word_weight
+        c_dense = self._char_vectorizer.transform(raw_texts).toarray().astype(np.float32) * self._char_weight
+        combined = np.hstack([w_dense, c_dense])
+        norms = np.linalg.norm(combined, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return (combined / norms).astype(np.float32).tolist()
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        stemmed = [" ".join(tokenize_french(t, remove_stopwords=True, apply_stemming=True)) for t in texts]
+        raw = [" ".join(_tokenize_raw_content(t)) for t in texts]
+        return self._encode_pair(stemmed, raw)
+
+    def embed_query(self, text: str) -> List[float]:
+        orig = tokenize_french(text, remove_stopwords=True, apply_stemming=True)
+        raw_toks = _tokenize_raw_content(text)
+        if not orig:
+            orig = tokenize_french(text, remove_stopwords=False, apply_stemming=True)
+        if not raw_toks:
+            raw_toks = tokenize_french(text, remove_stopwords=False, apply_stemming=False)
+        expanded = _expand_query_tokens(raw_toks, orig)
+        return self._encode_pair([" ".join(expanded)], [" ".join(raw_toks)])[0]
+
+
+def chunk_to_lc_document(chunk: Chunk) -> LCDocument:
+    """Convert a corpus Chunk into a LangChain Document preserving all metadata."""
+    return LCDocument(
+        page_content=chunk.embedding_text or f"{chunk.titre} {chunk.section} {chunk.content}",
+        metadata={
+            "chunk_id": chunk.chunk_id,
+            "document_id": chunk.document_id,
+            "titre": chunk.titre,
+            "type": chunk.type,
+            "date_publication": chunk.date_publication,
+            "version": chunk.version,
+            "source_url": chunk.source_url,
+            "fichier": chunk.fichier,
+            "section": chunk.section,
+            "chunk_index": chunk.chunk_index,
+        },
+    )
+
+
+class _LangChainHybridAdapter(LCBaseRetriever):
+    """LangChain BaseRetriever exposing HybridRetriever inside LCEL pipelines."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    hybrid: Any
+    top_k: int = 5
+    alpha: float = 0.55
+    diversify_docs: bool = True
+
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: CallbackManagerForRetrieverRun,
+    ) -> List[LCDocument]:
+        _ = run_manager
+        results = self.hybrid.retrieve(
+            query=query,
+            top_k=self.top_k,
+            alpha=self.alpha,
+            diversify_docs=self.diversify_docs,
+        )
+        docs: List[LCDocument] = []
+        for item in results:
+            doc = chunk_to_lc_document(item.chunk)
+            doc.metadata["combined_score"] = item.combined_score
+            doc.metadata["dense_score"] = item.dense_score
+            doc.metadata["bm25_score"] = item.bm25_score
+            doc.metadata["rrf_score"] = item.rrf_score
+            doc.metadata["rank"] = item.rank
+            doc.metadata["matched_terms"] = list(item.matched_terms)
+            docs.append(doc)
+        return docs
+
+
 class HybridRetriever:
     """Hybrid Dense (TF-IDF word+char_wb cosine) + Lexical (BM25Okapi) retriever.
 
@@ -312,6 +406,10 @@ class HybridRetriever:
         self._char_matrix: Any = None
         self._dense_matrix: Optional[np.ndarray] = None
         self._faiss_index: Any = None
+        self._lc_documents: List[LCDocument] = []
+        self._lc_embeddings: Optional[_HybridTfidfEmbeddings] = None
+        self._lc_vectorstore: Optional[LangChainFAISS] = None
+        self._lc_bm25: Optional[BM25Retriever] = None
         self._st_model: Any = None
 
         self._indexed: bool = False
@@ -452,13 +550,25 @@ class HybridRetriever:
         self._dense_matrix = combined / norms
 
         if faiss is not None and self._dense_matrix.shape[0] > 0:
-            dim = self._dense_matrix.shape[1]
-            index = faiss.IndexFlatIP(dim)
-            index.add(np.ascontiguousarray(self._dense_matrix, dtype=np.float32))
-            self._faiss_index = index
-            self._active_backend = "tfidf-word-char+faiss"
+            # Build a real LangChain FAISS vectorstore (cosine/IP over L2-normalized vectors)
+            self._lc_embeddings = _HybridTfidfEmbeddings(self._word_vectorizer, self._char_vectorizer)
+            text_embeddings = list(
+                zip(
+                    [doc.page_content for doc in self._lc_documents],
+                    self._dense_matrix.astype(np.float32).tolist(),
+                )
+            )
+            metadatas = [doc.metadata for doc in self._lc_documents]
+            self._lc_vectorstore = LangChainFAISS.from_embeddings(
+                text_embeddings=text_embeddings,
+                embedding=self._lc_embeddings,
+                metadatas=metadatas,
+                distance_strategy="MAX_INNER_PRODUCT",
+            )
+            self._faiss_index = self._lc_vectorstore.index
+            self._active_backend = "langchain-faiss+bm25"
         else:
-            self._active_backend = "tfidf-hybrid-word-char"
+            self._active_backend = "langchain-tfidf+bm25"
 
     def _save_cache(self) -> None:
         paths = self._cache_paths()
@@ -489,6 +599,10 @@ class HybridRetriever:
         self._doc_token_sets = []
         self._doc_raw_token_map = []
         self._faiss_index = None
+        self._lc_documents = []
+        self._lc_embeddings = None
+        self._lc_vectorstore = None
+        self._lc_bm25 = None
         self._word_vectorizer = None
         self._char_vectorizer = None
         self._word_matrix = None
@@ -501,14 +615,20 @@ class HybridRetriever:
 
         stemmed_texts, raw_texts = self._build_corpus_texts()
         self._compute_corpus_stats()
+        self._lc_documents = [chunk_to_lc_document(ch) for ch in self.chunks]
 
-        # 1. Lexical BM25 index
+        # 1. Lexical BM25 index via LangChain BM25Retriever (keeping exact French tokenizer)
         if BM25Okapi is not None:
-            self._bm25 = BM25Okapi(self._doc_tokens)
+            self._lc_bm25 = BM25Retriever.from_documents(
+                self._lc_documents,
+                preprocess_func=lambda t: tokenize_french(t, remove_stopwords=True, apply_stemming=True),
+                k=len(self.chunks),
+            )
+            self._bm25 = self._lc_bm25.vectorizer
         else:
             self._bm25 = None
 
-        # 2. Dense semantic vector index
+        # 2. Dense semantic vector index via LangChain FAISS
         used_st = self._try_load_sentence_transformer()
         if not used_st:
             self._build_tfidf_vectors(stemmed_texts, raw_texts)
@@ -516,6 +636,22 @@ class HybridRetriever:
         self._save_cache()
         self._indexed = True
         return self.backend_info()
+
+    def as_langchain_retriever(
+        self,
+        top_k: int = 5,
+        alpha: float = 0.55,
+        diversify_docs: bool = True,
+    ) -> LCBaseRetriever:
+        """Return a LangChain BaseRetriever interface for use in LCEL chains."""
+        if not self._indexed:
+            self.build_index(force=False)
+        return _LangChainHybridAdapter(
+            hybrid=self,
+            top_k=top_k,
+            alpha=alpha,
+            diversify_docs=diversify_docs,
+        )
 
     def _encode_query_dense(self, query_stemmed: str, query_raw: str) -> Tuple[np.ndarray, np.ndarray]:
         """Return (combined_dense_scores, word_only_cosine_scores) in [0, 1]."""
@@ -811,12 +947,14 @@ class HybridRetriever:
         doc_ids = sorted({c.document_id for c in self.chunks})
         return {
             "backend": self._active_backend,
+            "framework": "LangChain + FAISS + BM25Retriever",
             "requested_backend": self.embedding_backend,
             "chunk_count": len(self.chunks),
             "document_count": len(doc_ids),
             "has_bm25_lib": BM25Okapi is not None,
             "has_sklearn": TfidfVectorizer is not None,
             "has_faiss": faiss is not None,
+            "has_lc_vectorstore": self._lc_vectorstore is not None,
             "vector_dim": int(self._dense_matrix.shape[1]) if self._dense_matrix is not None and self._dense_matrix.ndim == 2 else 0,
             "fingerprint": self._fingerprint,
             "cache_dir": str(self.index_dir) if self.index_dir else None,
