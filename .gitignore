@@ -1,0 +1,14 @@
+# Secrets & local environment
+.env
+.env.local
+
+# Caches & virtual environments
+.cache/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS & temporary evaluation artifacts
+.DS_Store
+eval/*.tmp
